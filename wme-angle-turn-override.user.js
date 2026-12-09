@@ -1,13 +1,19 @@
 // ==UserScript==
 // @name         WME Auto Turn Override (44°-47°)
 // @namespace    https://github.com/EdjOne/wme-angle-turn-override
-// @version      1.0.0
+// @version      1.0.1
 // @description  Автоматично аналізує вузол на кути сірої зони (44°–47°) та встановлює примусову підказку «Поверніть ліворуч» / «Поверніть праворуч» (TIO)
 // @author       EdjOne
-// @match        *://*.waze.com/*editor*
-// @exclude      *://*.waze.com/user/editor*
-// @exclude      *://*.waze.com/editor/sdk/*
+// @match        https://www.waze.com/editor*
+// @match        https://www.waze.com/*/editor*
+// @match        https://beta.waze.com/editor*
+// @match        https://beta.waze.com/*/editor*
+// @exclude      https://www.waze.com/user/editor*
+// @exclude      https://beta.waze.com/user/editor*
+// @exclude      https://www.waze.com/editor/sdk/*
+// @exclude      https://beta.waze.com/editor/sdk/*
 // @grant        unsafeWindow
+// @noframes
 // @updateURL    https://raw.githubusercontent.com/EdjOne/wme-angle-turn-override/main/wme-angle-turn-override.user.js
 // @downloadURL  https://raw.githubusercontent.com/EdjOne/wme-angle-turn-override/main/wme-angle-turn-override.user.js
 // @license      MIT
@@ -18,7 +24,7 @@
 
   const SCRIPT_ID = 'wme-angle-turn-override';
   const SCRIPT_NAME = 'WME Auto Turn Override';
-  const SCRIPT_VERSION = '1.0.0';
+  const SCRIPT_VERSION = '1.0.1';
   const STORAGE_KEY = 'wme_ato_settings';
 
   // Waze turn classification constants (matching WME Junction Angle Info v4.2.0)
@@ -431,6 +437,53 @@
     return merged;
   }
 
+  /**
+   * Waits for WME's SDK_INITIALIZED promise to appear and resolve, then resolves getWmeSdk
+   * and returns an initialized SDK instance.
+   *
+   * Note: In WME, `window.getWmeSdk` is attached only after `window.SDK_INITIALIZED` resolves,
+   * so checking `getWmeSdk` beforehand will fail.
+   *
+   * @param {object} win - Window / unsafeWindow object
+   * @param {{timeoutMs?: number, intervalMs?: number}} [opts]
+   * @returns {Promise<object>}
+   */
+  async function waitForWmeSdk(win, { timeoutMs = 30000, intervalMs = 100 } = {}) {
+    const start = Date.now();
+    while (!win || !win.SDK_INITIALIZED) {
+      if (Date.now() - start >= timeoutMs) {
+        throw new Error('WME SDK_INITIALIZED не зʼявився вчасно');
+      }
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+
+    await win.SDK_INITIALIZED;
+
+    const getWmeSdkFn =
+      typeof win.getWmeSdk === 'function'
+        ? win.getWmeSdk
+        : typeof getWmeSdk === 'function'
+          ? getWmeSdk
+          : null;
+
+    if (!getWmeSdkFn) {
+      throw new Error('getWmeSdk недоступний після завершення SDK_INITIALIZED');
+    }
+
+    try {
+      return getWmeSdkFn({
+        scriptId: SCRIPT_ID,
+        scriptName: SCRIPT_NAME,
+        mode: 'async',
+      });
+    } catch (_) {
+      return getWmeSdkFn({
+        scriptId: SCRIPT_ID,
+        scriptName: SCRIPT_NAME,
+      });
+    }
+  }
+
   // Export pure logic for Node.js unit testing
   const exported = {
     TURN_ANGLE,
@@ -446,6 +499,7 @@
     analyzeNodeTurns,
     applyTurnInstructionOverride,
     sanitizeSettings,
+    waitForWmeSdk,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -896,20 +950,12 @@
   }
 
   async function init() {
-    if (!pageWindow.SDK_INITIALIZED || typeof pageWindow.getWmeSdk !== 'function') {
-      console.warn(`[${SCRIPT_NAME}] WME SDK не знайдено.`);
-      return;
-    }
+    sdk = await waitForWmeSdk(pageWindow);
 
-    await pageWindow.SDK_INITIALIZED;
-    sdk = pageWindow.getWmeSdk({
-      scriptId: SCRIPT_ID,
-      scriptName: SCRIPT_NAME,
-      mode: 'async',
-    });
-
+    // Register listener before checking isReady() so a wme-ready fired in between isn't missed.
+    const readyEvent = sdk.Events.once({ eventName: 'wme-ready' });
     if (!(await sdk.State.isReady())) {
-      await sdk.Events.once({ eventName: 'wme-ready' });
+      await readyEvent;
     }
 
     injectStyles();
@@ -920,6 +966,7 @@
       '<span>Turn 44-47°</span>';
 
     renderPanel();
+    console.info(`[${SCRIPT_NAME}] v${SCRIPT_VERSION} ініціалізовано`);
 
     sdk.Events.on({
       eventName: 'wme-selection-changed',

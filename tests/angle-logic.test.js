@@ -15,6 +15,7 @@ const {
   analyzeNodeTurns,
   applyTurnInstructionOverride,
   sanitizeSettings,
+  waitForWmeSdk,
 } = require('../wme-angle-turn-override.user.js');
 
 /**
@@ -417,4 +418,25 @@ test('sanitizeSettings validates bounds and restores defaults safely', () => {
   assert.equal(s.autoApplyOnSelect, false);
   assert.equal(s.minAngle, 44.0);
   assert.equal(s.maxAngle, 47.0);
+});
+
+test('waitForWmeSdk waits for SDK_INITIALIZED before accessing getWmeSdk', async () => {
+  const fakeWin = {};
+  const fakeSdkInstance = { id: 'mock-sdk' };
+
+  setTimeout(() => {
+    fakeWin.SDK_INITIALIZED = new Promise((resolve) => {
+      setTimeout(() => {
+        fakeWin.getWmeSdk = (opts) => {
+          assert.equal(opts.scriptId, 'wme-angle-turn-override');
+          assert.equal(opts.mode, 'async');
+          return fakeSdkInstance;
+        };
+        resolve();
+      }, 20);
+    });
+  }, 20);
+
+  const sdk = await waitForWmeSdk(fakeWin, { timeoutMs: 1000, intervalMs: 5 });
+  assert.equal(sdk, fakeSdkInstance);
 });
