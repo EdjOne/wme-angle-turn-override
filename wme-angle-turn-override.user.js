@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Auto Turn Override (44°-47°)
 // @namespace    https://github.com/EdjOne/wme-angle-turn-override
-// @version      1.1.0
+// @version      1.1.1
 // @description  Автоматично аналізує вузол на кути сірої зони (44°–47°) та встановлює примусову підказку «Поверніть ліворуч» / «Поверніть праворуч» (TIO)
 // @author       EdjOne
 // @match        https://www.waze.com/editor*
@@ -24,7 +24,7 @@
 
   const SCRIPT_ID = 'wme-angle-turn-override';
   const SCRIPT_NAME = 'WME Auto Turn Override';
-  const SCRIPT_VERSION = '1.1.0';
+  const SCRIPT_VERSION = '1.1.1';
   const STORAGE_KEY = 'wme_ato_settings';
 
   // Waze turn classification constants (matching WME Junction Angle Info v4.2.0)
@@ -898,6 +898,11 @@
       <div class="wme-ato-card">
         <div class="wme-ato-card-title">Останні дії</div>
         <div class="wme-ato-card-body">${logsHtml}</div>
+      </div>
+
+      <div style="margin-top:12px;padding-top:6px;border-top:1px solid #eee;width:100%;box-sizing:border-box;">
+        <div style="background:#005bbb;color:#fff;padding:8px;font-size:25px;text-align:center;width:100%;box-sizing:border-box;">made in</div>
+        <div style="background:#ffd500;color:#000;padding:8px;font-size:25px;text-align:center;width:100%;box-sizing:border-box;">Ukraine</div>
       </div>
     `;
 
