@@ -8,6 +8,8 @@ const {
   GRAY_ZONE,
   DEFAULT_MIN_ANGLE,
   DEFAULT_MAX_ANGLE,
+  NON_DRIVABLE_ROAD_TYPES,
+  sphericalBearing,
   geodesicBearing,
   getSegmentDepartureAngle,
   computeTurnAngle,
@@ -20,25 +22,64 @@ const {
 
 /**
  * Helper to create a destination [lon, lat] point from origin [lon, lat] at compass bearing (deg)
- * and distance (meters) on a sphere, for building realistic test segments.
+ * and distance (meters) on the WGS84 ellipsoid (Vincenty direct formula).
  */
 function destinationPoint(origin, distanceMeters, compassBearingDeg) {
-  const R = 6371008.8;
-  const delta = distanceMeters / R;
-  const theta = (compassBearingDeg * Math.PI) / 180;
-  const lat1 = (origin[1] * Math.PI) / 180;
+  const a = 6378137.0;
+  const f = 1 / 298.257223563;
+  const b = (1 - f) * a;
   const lon1 = (origin[0] * Math.PI) / 180;
+  const lat1 = (origin[1] * Math.PI) / 180;
+  const alpha1 = (compassBearingDeg * Math.PI) / 180;
 
-  const lat2 = Math.asin(
-    Math.sin(lat1) * Math.cos(delta) +
-      Math.cos(lat1) * Math.sin(delta) * Math.cos(theta),
+  const sinAlpha1 = Math.sin(alpha1);
+  const cosAlpha1 = Math.cos(alpha1);
+  const tanU1 = (1 - f) * Math.tan(lat1);
+  const cosU1 = 1 / Math.sqrt(1 + tanU1 * tanU1);
+  const sinU1 = tanU1 * cosU1;
+
+  const sigma1 = Math.atan2(tanU1, cosAlpha1);
+  const sinAlpha = cosU1 * sinAlpha1;
+  const cosSqAlpha = 1 - sinAlpha * sinAlpha;
+  const uSq = (cosSqAlpha * (a * a - b * b)) / (b * b);
+  const A = 1 + (uSq / 16384) * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
+  const B = (uSq / 1024) * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
+
+  let sigma = distanceMeters / (b * A);
+  let sigmaP;
+  let cos2SigmaM;
+  let sinSigma;
+  let cosSigma;
+
+  do {
+    cos2SigmaM = Math.cos(2 * sigma1 + sigma);
+    sinSigma = Math.sin(sigma);
+    cosSigma = Math.cos(sigma);
+    const deltaSigma =
+      B *
+      sinSigma *
+      (cos2SigmaM +
+        (B / 4) *
+          (cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM) -
+            (B / 6) * cos2SigmaM * (-3 + 4 * sinSigma * sinSigma) * (-3 + 4 * cos2SigmaM * cos2SigmaM)));
+    sigmaP = sigma;
+    sigma = distanceMeters / (b * A) + deltaSigma;
+  } while (Math.abs(sigma - sigmaP) > 1e-12);
+
+  const tmp = sinU1 * sinSigma - cosU1 * cosSigma * cosAlpha1;
+  const lat2 = Math.atan2(
+    sinU1 * cosSigma + cosU1 * sinSigma * cosAlpha1,
+    (1 - f) * Math.sqrt(sinAlpha * sinAlpha + tmp * tmp),
   );
-  const lon2 =
-    lon1 +
-    Math.atan2(
-      Math.sin(theta) * Math.sin(delta) * Math.cos(lat1),
-      Math.cos(delta) - Math.sin(lat1) * Math.sin(lat2),
-    );
+  const lambda = Math.atan2(sinSigma * sinAlpha1, cosU1 * cosSigma - sinU1 * sinSigma * cosAlpha1);
+  const C = (f / 16) * cosSqAlpha * (4 + f * (4 - 3 * cosSqAlpha));
+  const L =
+    lambda -
+    (1 - C) *
+      f *
+      sinAlpha *
+      (sigma + C * sinSigma * (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)));
+  const lon2 = lon1 + L;
 
   return [(lon2 * 180) / Math.PI, (lat2 * 180) / Math.PI];
 }
@@ -439,4 +480,117 @@ test('waitForWmeSdk waits for SDK_INITIALIZED before accessing getWmeSdk', async
 
   const sdk = await waitForWmeSdk(fakeWin, { timeoutMs: 1000, intervalMs: 5 });
   assert.equal(sdk, fakeSdkInstance);
+});
+
+test('geodesicBearing uses WGS84 ellipsoid and differs ~0.08° from spherical at 50°N', () => {
+  const origin = [30.5234, 50.0];
+  const dLat = 0.001;
+  const dLon = 0.001 / Math.cos((50.0 * Math.PI) / 180);
+  const diag = [origin[0] + dLon, origin[1] + dLat];
+
+  const sph = sphericalBearing(origin, diag);
+  const wgs = geodesicBearing(origin, diag);
+  const diff = Math.abs(wgs - sph);
+
+  assert.ok(Math.abs(sph - 45.0) < 0.01, `Expected spherical ~45°, got ${sph}`);
+  assert.ok(diff > 0.05 && diff < 0.15, `Expected WGS84 vs sphere diff ~0.08°, got ${diff}`);
+  assert.ok(Math.abs(geodesicBearing(origin, [origin[0], origin[1] + 0.001]) - 0) < 1e-6);
+  assert.ok(Math.abs(geodesicBearing(origin, [origin[0] + 0.001, origin[1]]) - 90) < 1e-3);
+});
+
+test('analyzeNodeTurns excludes U-turns on 2-segment nodes and non-drivable segments', async () => {
+  const center = [30.5234, 50.4501];
+
+  // 2-segment bend ~45° with allowed U-turn (101->101) must still be skipped as few_segments
+  const seg1 = {
+    id: 101,
+    fromNodeId: 1,
+    toNodeId: 10,
+    roadType: 1,
+    junctionId: null,
+    geometry: { type: 'LineString', coordinates: [destinationPoint(center, 100, 180), center] },
+  };
+  const seg2 = {
+    id: 102,
+    fromNodeId: 10,
+    toNodeId: 2,
+    roadType: 1,
+    junctionId: null,
+    geometry: { type: 'LineString', coordinates: [center, destinationPoint(center, 100, 45)] },
+  };
+  const segTrail = {
+    id: 103,
+    fromNodeId: 10,
+    toNodeId: 3,
+    roadType: 5, // Walking Trail (non-drivable)
+    junctionId: null,
+    geometry: { type: 'LineString', coordinates: [center, destinationPoint(center, 100, -45)] },
+  };
+
+  assert.ok(NON_DRIVABLE_ROAD_TYPES.has(5));
+  assert.ok(NON_DRIVABLE_ROAD_TYPES.has(18));
+
+  const sdkTwo = createMockSdk({
+    nodes: { 10: { id: 10, connectedSegmentIds: [101, 102] } },
+    segments: { 101: seg1, 102: seg2 },
+  });
+  const resTwo = await analyzeNodeTurns(sdkTwo, 10);
+  assert.equal(resTwo.reason, 'few_segments');
+  assert.equal(resTwo.candidates.length, 0);
+
+  // 3rd segment is a Walking Trail -> only 2 drivable segments -> few_segments
+  const sdkWithTrail = createMockSdk({
+    nodes: { 10: { id: 10, connectedSegmentIds: [101, 102, 103] } },
+    segments: { 101: seg1, 102: seg2, 103: segTrail },
+  });
+  const resTrail = await analyzeNodeTurns(sdkWithTrail, 10);
+  assert.equal(resTrail.reason, 'few_segments');
+  assert.equal(resTrail.candidates.length, 0);
+});
+
+test('analyzeNodeTurns skips 44-47° turn when incoming segment has only 1 allowed non-U-turn exit', async () => {
+  const center = [30.5234, 50.4501];
+  const segIn = {
+    id: 301,
+    fromNodeId: 1,
+    toNodeId: 30,
+    roadType: 1,
+    junctionId: null,
+    geometry: { type: 'LineString', coordinates: [destinationPoint(center, 100, 180), center] },
+  };
+  const segOnlyExit = {
+    id: 302,
+    fromNodeId: 30,
+    toNodeId: 2,
+    roadType: 1,
+    junctionId: null,
+    geometry: { type: 'LineString', coordinates: [center, destinationPoint(center, 100, 45.5)] },
+  };
+  const segBlockedExit = {
+    id: 303,
+    fromNodeId: 30,
+    toNodeId: 3,
+    roadType: 1,
+    junctionId: null,
+    geometry: { type: 'LineString', coordinates: [center, destinationPoint(center, 100, 0)] },
+  };
+
+  const sdk = createMockSdk({
+    nodes: { 30: { id: 30, connectedSegmentIds: [301, 302, 303] } },
+    segments: { 301: segIn, 302: segOnlyExit, 303: segBlockedExit },
+    disallowedPairs: ['301->303'],
+    directionBlockedPairs: ['302->301', '303->301'],
+  });
+
+  const resSkip = await analyzeNodeTurns(sdk, 30, { skipSingleAllowedExit: true });
+  assert.equal(resSkip.candidates.length, 0);
+  assert.ok(
+    resSkip.skipped.some(
+      (s) => s.fromSegmentId === 301 && s.toSegmentId === 302 && s.status === 'single_allowed_exit',
+    ),
+  );
+
+  const resInclude = await analyzeNodeTurns(sdk, 30, { skipSingleAllowedExit: false });
+  assert.equal(resInclude.candidates.length, 1);
+  assert.equal(resInclude.candidates[0].targetOpCode, 'TURN_RIGHT');
 });

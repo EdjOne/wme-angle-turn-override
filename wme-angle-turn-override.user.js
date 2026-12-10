@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Auto Turn Override (44°-47°)
 // @namespace    https://github.com/EdjOne/wme-angle-turn-override
-// @version      1.0.1
+// @version      1.1.0
 // @description  Автоматично аналізує вузол на кути сірої зони (44°–47°) та встановлює примусову підказку «Поверніть ліворуч» / «Поверніть праворуч» (TIO)
 // @author       EdjOne
 // @match        https://www.waze.com/editor*
@@ -24,7 +24,7 @@
 
   const SCRIPT_ID = 'wme-angle-turn-override';
   const SCRIPT_NAME = 'WME Auto Turn Override';
-  const SCRIPT_VERSION = '1.0.1';
+  const SCRIPT_VERSION = '1.1.0';
   const STORAGE_KEY = 'wme_ato_settings';
 
   // Waze turn classification constants (matching WME Junction Angle Info v4.2.0)
@@ -33,9 +33,14 @@
   const DEFAULT_MIN_ANGLE = TURN_ANGLE - GRAY_ZONE; // 44.0°
   const DEFAULT_MAX_ANGLE = TURN_ANGLE + GRAY_ZONE; // 47.0°
 
+  // Non-drivable WME road types excluded from vehicle routing analysis
+  // 5: Walking Trail, 10: Pedestrian Boardwalk, 16: Stairway, 18: Railroad, 19: Runway
+  const NON_DRIVABLE_ROAD_TYPES = new Set([5, 10, 16, 18, 19]);
+
   const DEFAULT_SETTINGS = Object.freeze({
     autoApplyOnSelect: true,
     skipExistingOverride: true,
+    skipSingleAllowedExit: true,
     showToast: true,
     minAngle: DEFAULT_MIN_ANGLE,
     maxAngle: DEFAULT_MAX_ANGLE,
@@ -50,14 +55,14 @@
   }
 
   /**
-   * Computes spherical forward azimuth (compass bearing in degrees, [-180, 180], 0 = North, CW)
-   * matching @turf/turf@7 turf.bearing().
+   * Computes spherical forward azimuth (compass bearing in degrees, [-180, 180], 0 = North, CW).
+   * Used as a fallback for nearly-antipodal points if Vincenty does not converge.
    *
    * @param {number[]} p1 - [lon, lat]
    * @param {number[]} p2 - [lon, lat]
    * @returns {number}
    */
-  function geodesicBearing(p1, p2) {
+  function sphericalBearing(p1, p2) {
     const lon1 = toRadians(p1[0]);
     const lat1 = toRadians(p1[1]);
     const lon2 = toRadians(p2[0]);
@@ -67,6 +72,77 @@
       Math.cos(lat1) * Math.sin(lat2) -
       Math.sin(lat1) * Math.cos(lat2) * Math.cos(lon2 - lon1);
     return toDegrees(Math.atan2(a, b));
+  }
+
+  /**
+   * Computes ellipsoidal (WGS84) forward azimuth via Vincenty's inverse formula
+   * (compass bearing in degrees, [-180, 180], 0 = North, CW).
+   * More accurate than spherical bearing near 44°/47° thresholds (~0.1° difference at mid-latitudes).
+   *
+   * @param {number[]} p1 - [lon, lat]
+   * @param {number[]} p2 - [lon, lat]
+   * @returns {number}
+   */
+  function geodesicBearing(p1, p2) {
+    const a = 6378137.0;
+    const f = 1 / 298.257223563;
+    const phi1 = toRadians(p1[1]);
+    const phi2 = toRadians(p2[1]);
+    const L = toRadians(p2[0] - p1[0]);
+
+    if (Math.abs(phi1 - phi2) < 1e-15 && Math.abs(L) < 1e-15) {
+      return 0;
+    }
+
+    const U1 = Math.atan((1 - f) * Math.tan(phi1));
+    const U2 = Math.atan((1 - f) * Math.tan(phi2));
+    const sinU1 = Math.sin(U1);
+    const cosU1 = Math.cos(U1);
+    const sinU2 = Math.sin(U2);
+    const cosU2 = Math.cos(U2);
+
+    let lambda = L;
+    let lambdaPrev;
+    let iterLimit = 100;
+    let sinLambda;
+    let cosLambda;
+    let sinSigma;
+    let cosSigma;
+    let sigma;
+    let sinAlpha;
+    let cosSqAlpha;
+    let cos2SigmaM;
+
+    do {
+      sinLambda = Math.sin(lambda);
+      cosLambda = Math.cos(lambda);
+      const term1 = cosU2 * sinLambda;
+      const term2 = cosU1 * sinU2 - sinU1 * cosU2 * cosLambda;
+      sinSigma = Math.sqrt(term1 * term1 + term2 * term2);
+      if (sinSigma === 0) {
+        return 0;
+      }
+      cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda;
+      sigma = Math.atan2(sinSigma, cosSigma);
+      sinAlpha = (cosU1 * cosU2 * sinLambda) / sinSigma;
+      cosSqAlpha = 1 - sinAlpha * sinAlpha;
+      cos2SigmaM = cosSqAlpha !== 0 ? cosSigma - (2 * sinU1 * sinU2) / cosSqAlpha : 0;
+      const C = (f / 16) * cosSqAlpha * (4 + f * (4 - 3 * cosSqAlpha));
+      lambdaPrev = lambda;
+      lambda =
+        L +
+        (1 - C) *
+          f *
+          sinAlpha *
+          (sigma + C * sinSigma * (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)));
+    } while (Math.abs(lambda - lambdaPrev) > 1e-12 && --iterLimit > 0);
+
+    if (iterLimit === 0) {
+      return sphericalBearing(p1, p2);
+    }
+
+    const alpha1 = Math.atan2(cosU2 * sinLambda, cosU1 * sinU2 - sinU1 * cosU2 * cosLambda);
+    return toDegrees(alpha1);
   }
 
   /**
@@ -200,6 +276,7 @@
       ? Number(options.maxAngle)
       : DEFAULT_MAX_ANGLE;
     const skipExistingOverride = options.skipExistingOverride !== false;
+    const skipSingleAllowedExit = options.skipSingleAllowedExit !== false;
 
     const node = await sdk.DataModel.Nodes.getById({ nodeId });
     if (!node || !Array.isArray(node.connectedSegmentIds) || node.connectedSegmentIds.length < 3) {
@@ -232,9 +309,21 @@
     for (const segmentId of node.connectedSegmentIds) {
       const seg = await sdk.DataModel.Segments.getById({ segmentId });
       if (!seg) continue;
+      if (seg.roadType != null && NON_DRIVABLE_ROAD_TYPES.has(seg.roadType)) continue;
       const angle = getSegmentDepartureAngle(nodeId, seg);
       const label = await getSegmentLabel(seg);
       segmentEntries.push({ seg, angle, label });
+    }
+
+    if (segmentEntries.length < 3) {
+      return {
+        nodeId,
+        segmentCount: segmentEntries.length,
+        canEdit: false,
+        reason: 'few_segments',
+        candidates: [],
+        skipped: [],
+      };
     }
 
     const turns = (await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId })) || [];
@@ -259,9 +348,10 @@
     for (const sIn of segmentEntries) {
       if (sIn.angle == null || sIn.seg.junctionId != null) continue;
 
+      // Pre-compute allowed non-U-turn exits (explicitly excludes sOut.seg.id === sIn.seg.id)
+      const allowedExits = [];
       for (const sOut of segmentEntries) {
         if (sIn.seg.id === sOut.seg.id) continue;
-        if (sOut.angle == null || sOut.seg.junctionId != null) continue;
 
         const dirAllowed = await sdk.DataModel.Turns.isTurnAllowedBySegmentDirections({
           fromSegmentId: sIn.seg.id,
@@ -276,6 +366,12 @@
           toSegmentId: sOut.seg.id,
         });
         if (!turnAllowed) continue;
+
+        allowedExits.push(sOut);
+      }
+
+      for (const sOut of allowedExits) {
+        if (sOut.angle == null || sOut.seg.junctionId != null) continue;
 
         const angle = computeTurnAngle(sIn.angle, sOut.angle);
         const targetOpCode = classifyGrayZoneTurn(angle, minAngle, maxAngle);
@@ -301,6 +397,8 @@
           skipped.push(Object.assign({}, item, { status: 'already_matching' }));
         } else if (existingOpCode !== null && skipExistingOverride) {
           skipped.push(Object.assign({}, item, { status: 'existing_override' }));
+        } else if (skipSingleAllowedExit && allowedExits.length <= 1) {
+          skipped.push(Object.assign({}, item, { status: 'single_allowed_exit' }));
         } else {
           candidates.push(item);
         }
@@ -309,7 +407,7 @@
 
     return {
       nodeId,
-      segmentCount: node.connectedSegmentIds.length,
+      segmentCount: segmentEntries.length,
       canEdit,
       reason: null,
       candidates,
@@ -421,6 +519,7 @@
     const merged = Object.assign({}, DEFAULT_SETTINGS, raw && typeof raw === 'object' ? raw : {});
     merged.autoApplyOnSelect = Boolean(merged.autoApplyOnSelect);
     merged.skipExistingOverride = Boolean(merged.skipExistingOverride);
+    merged.skipSingleAllowedExit = Boolean(merged.skipSingleAllowedExit);
     merged.showToast = Boolean(merged.showToast);
 
     let minAngle = parseFloat(merged.minAngle);
@@ -490,7 +589,9 @@
     GRAY_ZONE,
     DEFAULT_MIN_ANGLE,
     DEFAULT_MAX_ANGLE,
+    NON_DRIVABLE_ROAD_TYPES,
     DEFAULT_SETTINGS,
+    sphericalBearing,
     geodesicBearing,
     getSegmentDepartureAngle,
     computeTurnAngle,
@@ -702,6 +803,9 @@
               } else if (item.status === 'existing_override') {
                 badgeClass = 'wme-ato-badge-skip';
                 badgeText = `Пропущено (${escapeHtml(item.existingOpCode)})`;
+              } else if (item.status === 'single_allowed_exit') {
+                badgeClass = 'wme-ato-badge-skip';
+                badgeText = 'Пропущено (1 вихід)';
               } else if (!res.canEdit) {
                 badgeClass = 'wme-ato-badge-err';
                 badgeText = 'Недостатньо прав';
@@ -759,6 +863,10 @@
             <input type="checkbox" id="wme-ato-skip" ${settings.skipExistingOverride ? 'checked' : ''}>
           </div>
           <div class="wme-ato-row">
+            <label for="wme-ato-single-exit">Пропускати, якщо лише 1 дозволений вихід</label>
+            <input type="checkbox" id="wme-ato-single-exit" ${settings.skipSingleAllowedExit ? 'checked' : ''}>
+          </div>
+          <div class="wme-ato-row">
             <label for="wme-ato-toast-cb">Показувати сповіщення</label>
             <input type="checkbox" id="wme-ato-toast-cb" ${settings.showToast ? 'checked' : ''}>
           </div>
@@ -800,6 +908,7 @@
   function bindPanelEvents() {
     const autoEl = document.getElementById('wme-ato-auto');
     const skipEl = document.getElementById('wme-ato-skip');
+    const singleExitEl = document.getElementById('wme-ato-single-exit');
     const toastEl = document.getElementById('wme-ato-toast-cb');
     const minEl = document.getElementById('wme-ato-min');
     const maxEl = document.getElementById('wme-ato-max');
@@ -815,6 +924,12 @@
     if (skipEl) {
       skipEl.addEventListener('change', async () => {
         saveSettings(Object.assign({}, settings, { skipExistingOverride: skipEl.checked }));
+        await processCurrentSelection(false);
+      });
+    }
+    if (singleExitEl) {
+      singleExitEl.addEventListener('change', async () => {
+        saveSettings(Object.assign({}, settings, { skipSingleAllowedExit: singleExitEl.checked }));
         await processCurrentSelection(false);
       });
     }
